@@ -84,7 +84,7 @@ COPY --from=backend /src/target/release/libplugin_*.so /app/plugins/
 COPY --from=web    /src/web/dist /app/web/dist
 COPY config/ /app/config/
 
-# data 目录放配置库、授权文件、离线队列与日志；以卷方式挂出才能持久化
+# data 目录放配置库、容器身份、授权文件、离线队列与日志；以卷方式挂出才能持久化
 RUN mkdir -p /app/data /app/logs && chown -R gateway:gateway /app
 
 USER gateway:gateway
@@ -95,6 +95,7 @@ USER gateway:gateway
 ARG GATEWAY_BUILD_REV=unknown
 ENV GATEWAY_PORT=3000 \
     GATEWAY_DATA_DIR=/app/data \
+    GATEWAY_IDENTITY_FILE=/app/data/container-identity \
     GATEWAY_STATIC_DIR=/app/web/dist \
     GATEWAY_PLUGINS_DIR=/app/plugins \
     GATEWAY_BUILD_REV=${GATEWAY_BUILD_REV} \

@@ -19,6 +19,8 @@ services:
     ports:
       - "3000:3000"
     environment:
+      # 身份与 license.dat 同卷持久化；重建/升级保留，不要共享给另一部署。
+      GATEWAY_IDENTITY_FILE: /app/data/container-identity
       # --- 安全相关（生产必填）---
       # 敏感配置（MQTT 口令等）落盘加密密钥；不设置则明文并告警
       GATEWAY_SECRET_KEY: ""
@@ -34,7 +36,7 @@ services:
       GATEWAY_PLUGIN_ISOLATION: "process"
       RUST_LOG: "info"
     volumes:
-      # 配置库、授权文件、节点日志都在这里，必须持久化
+      # 配置库、容器身份、授权文件、节点日志都在这里，必须持久化
       - gateway-data:/app/data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]

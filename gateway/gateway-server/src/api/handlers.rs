@@ -455,7 +455,13 @@ pub async fn version() -> Json<serde_json::Value> {
 // ---------- License（完全离线，无网络请求）----------
 /// 返回当前设备机器码，供客户发送给管理员生成授权文件。
 pub async fn license_machine_id() -> Result<Json<serde_json::Value>, ApiError> {
-    let mid = crate::license::machine_id().map_err(ApiError::internal)?;
+    let mid = crate::license::machine_id().map_err(|message| {
+        ApiError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "machine_identity_unavailable",
+            message,
+        )
+    })?;
     Ok(Json(serde_json::json!({ "machineId": mid })))
 }
 

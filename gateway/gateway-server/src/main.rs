@@ -122,6 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(|_| std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())));
     logging::init_logging(&config, node_log_names.clone());
 
+    // 在创建数据库或加载插件之前初始化容器身份，避免产生半初始化的部署。
+    license::initialize_identity(&config.data_dir).map_err(|message| {
+        tracing::error!("machine_identity_unavailable: {}", message);
+        std::io::Error::other(message)
+    })?;
+
     let mut mgr = Manager::with_limits(config.bus_capacity, config.max_concurrent_polls);
     let mut loader_opt: Option<PluginLoader> = None;
 

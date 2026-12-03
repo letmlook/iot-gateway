@@ -450,7 +450,10 @@ fn upload_config_file() {}
     get,
     path = "/api/license/machine-id",
     tag = "license",
-    responses((status = 200, description = "机器码 { machineId }", body = Object))
+    responses(
+        (status = 200, description = "机器码 { machineId }", body = Object),
+        (status = 503, description = "身份不可用（machine_identity_unavailable）；检查持久化身份文件或原生系统标识", body = Error),
+    )
 )]
 fn license_machine_id() {}
 
