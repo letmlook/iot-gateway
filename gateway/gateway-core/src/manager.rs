@@ -23,6 +23,19 @@ use crate::persist::{apply_to_store, Snapshot};
 type SouthRegistry = HashMap<String, Arc<dyn SouthPlugin>>;
 type NorthRegistry = HashMap<String, Arc<dyn NorthPlugin>>;
 
+/// 取消后等待消费任务及其分区转发任务退出，再操作插件生命周期。
+struct NorthConsumer {
+    cancel: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl NorthConsumer {
+    async fn stop(self) {
+        let _ = self.cancel.send(());
+        let _ = self.task.await;
+    }
+}
+
 /// 南向节点连接状态（由最近一次采集结果推断：成功为已连接，失败为异常）
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct SouthConnectionState {
@@ -59,8 +72,8 @@ pub struct Manager {
     north_plugins: NorthRegistry,
     /// 南向轮询 task 的 cancel 发令（broadcast，每个 group 任务 subscribe）
     south_cancel: Arc<RwLock<HashMap<NodeId, tokio::sync::broadcast::Sender<()>>>>,
-    /// 北向消费 task 的 cancel 发令
-    north_cancel: Arc<RwLock<HashMap<NodeId, tokio::sync::oneshot::Sender<()>>>>,
+    /// 北向消费任务及取消发令（包含分区转发任务的回收）
+    north_cancel: Arc<RwLock<HashMap<NodeId, NorthConsumer>>>,
     /// 数据流链路监控
     pub data_flow_metrics: Arc<DataFlowMetrics>,
     /// 南向节点连接状态（按最近一次 poll 结果更新，供 API 与前端展示）
@@ -382,14 +395,17 @@ impl Manager {
         let Some(plugin) = self.north_plugin(&plugin_name) else {
             return;
         };
-        let mut c = self.north_cancel.write().await;
-        if let Some(tx) = c.remove(&north_node_id) {
-            let _ = tx.send(());
-        }
-        drop(c);
+        self.stop_north_consumer(north_node_id).await;
         plugin.set_subscriptions(north_node_id, &subs).await.ok();
         self.spawn_north_consumer(north_node_id, plugin, &subs)
             .await;
+    }
+
+    async fn stop_north_consumer(&self, id: NodeId) {
+        let consumer = self.north_cancel.write().await.remove(&id);
+        if let Some(consumer) = consumer {
+            consumer.stop().await;
+        }
     }
 
     /// 启动（或重启）北向节点的总线消费任务。
@@ -409,9 +425,10 @@ impl Manager {
         let (agg_tx, mut agg_rx) = tokio::sync::mpsc::channel::<
             Result<Arc<gateway_sdk::GroupData>, tokio::sync::broadcast::error::RecvError>,
         >((recvs.len() * 64).clamp(64, 4096));
+        let mut forwarders = tokio::task::JoinSet::new();
         for mut r in recvs {
             let tx = agg_tx.clone();
-            tokio::spawn(async move {
+            forwarders.spawn(async move {
                 loop {
                     match r.recv().await {
                         Ok(d) => {
@@ -432,18 +449,13 @@ impl Manager {
         }
         drop(agg_tx);
 
-        let (tx, mut rx) = tokio::sync::oneshot::channel();
-        {
-            let mut c = self.north_cancel.write().await;
-            c.insert(id, tx);
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let sub_set = subscription_set(subs);
         let metrics = self.data_flow_metrics.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut rx => break,
-                    maybe = agg_rx.recv() => match maybe {
+        let task = tokio::spawn(async move {
+            let consume = async {
+                loop {
+                    match agg_rx.recv().await {
                         // 所有分区通道都已关闭（订阅被清空）
                         None => break,
                         Some(Ok(data)) => {
@@ -459,10 +471,14 @@ impl Manager {
                                 );
                                 match plugin.on_group_data(id, data).await {
                                     Ok(()) => {
-                                        metrics.north_on_group_data_ok.fetch_add(1, Ordering::Relaxed);
+                                        metrics
+                                            .north_on_group_data_ok
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                     Err(e) => {
-                                        metrics.north_on_group_data_err.fetch_add(1, Ordering::Relaxed);
+                                        metrics
+                                            .north_on_group_data_err
+                                            .fetch_add(1, Ordering::Relaxed);
                                         error!(node_id = ?id, "on_group_data error: {}", e);
                                     }
                                 }
@@ -477,8 +493,21 @@ impl Manager {
                         Some(Err(_)) => {}
                     }
                 }
+            };
+            // 取消覆盖整个消费 future，包括正在等待的插件回调。
+            // 优先处理取消，避免旧队列在停启或订阅替换后继续转发。
+            tokio::select! {
+                biased;
+                _ = rx => {}
+                _ = consume => {}
             }
+            // 空闲转发任务停在 broadcast.recv，不能靠下次 send 发现汇聚端已关闭。
+            forwarders.shutdown().await;
         });
+        self.north_cancel
+            .write()
+            .await
+            .insert(id, NorthConsumer { cancel: tx, task });
     }
 
     /// 获取北向节点的订阅
@@ -561,6 +590,7 @@ impl Manager {
                 let plugin = self
                     .north_plugin(&plugin_name)
                     .ok_or("north plugin not found")?;
+                self.stop_north_consumer(id).await;
                 plugin.start(id).await.map_err(|e| e.to_string())?;
                 let subs = self.get_north_subscriptions(id).await;
                 plugin
@@ -603,11 +633,7 @@ impl Manager {
             let _ = p.stop(id).await;
         }
         if let Some(p) = plugin_north {
-            let mut c = self.north_cancel.write().await;
-            if let Some(tx) = c.remove(&id) {
-                let _ = tx.send(());
-            }
-            drop(c);
+            self.stop_north_consumer(id).await;
             let _ = p.stop(id).await;
         }
         self.store.node_update_state(id, NodeState::Stopped);
