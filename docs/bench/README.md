@@ -8,9 +8,23 @@
 ./scripts/bench.sh                 # 完整规模 → docs/bench/baseline-<日期>.md
 ./scripts/bench.sh --quick         # 小规模（约 1/10），用于提交前快速回归
 cargo run --release -p gateway-bench            # 只看结果，不落盘
+cargo run --release -p gateway-bench -- --json docs/bench/run1.json
+cargo run --release -p gateway-bench -- --out docs/bench/report.md --json docs/bench/run2.json
 ```
 
-CI 中由 `.github/workflows/bench-nightly.yml` 每晚跑一次并存为构建产物。
+`--json <路径>` 与 `--out <路径>` 独立控制 JSON 和 Markdown 文件输出；标准输出始终保留 Markdown。
+写入失败时程序以非零状态退出，并报告目标路径。
+
+CI 中由 `.github/workflows/bench-nightly.yml` 每晚运行三轮，保存原始 JSON、最后一轮 Markdown
+及按指标取中位数的 `latest.json`。每轮必须生成非空 JSON；汇总脚本拒绝缺失、损坏或无有效指标的报告，
+全部成功后才替换 `latest.json`。缓存只保存 `latest.json`，下次恢复后将其复制为 `prev/latest.json` 进行对比。
+
+针对性回归验证：
+
+```bash
+cargo test --release -p gateway-bench --test output
+python3 -m unittest discover -s scripts -p test_bench.py -v
+```
 
 ## 怎么读
 

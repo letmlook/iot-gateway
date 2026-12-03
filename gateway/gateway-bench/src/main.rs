@@ -512,6 +512,17 @@ fn bench_json_roundtrip(tags: usize, iters: usize) -> (Duration, usize) {
 
 // ---------- main ----------
 
+fn write_report(path: &str, content: &str) {
+    let path = std::path::Path::new(path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|err| panic!("无法创建报告目录（目标 {}）：{}", path.display(), err));
+    }
+    std::fs::write(path, content)
+        .unwrap_or_else(|err| panic!("无法写入报告 {}：{}", path.display(), err));
+    println!("（已写入 {}）", path.display());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quick = args.iter().any(|a| a == "--quick");
@@ -701,19 +712,9 @@ fn main() {
     print!("{}", md);
 
     if let Some(path) = out {
-        let p = std::path::PathBuf::from(&path);
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&p, &md).expect("write report");
-        println!("\n（已写入 {}）", p.display());
-        if let Some(jp) = json_out {
-            let jp = std::path::PathBuf::from(&jp);
-            if let Some(parent) = jp.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&jp, report.json()).expect("write bench json");
-            println!("（JSON 已写入 {}）", jp.display());
-        }
+        write_report(&path, &md);
+    }
+    if let Some(path) = json_out {
+        write_report(&path, &report.json());
     }
 }

@@ -12,6 +12,7 @@
   - 元数据（os/arch/rustc/date）取最后一个报告（代表本批最近一次运行）。
 """
 import json
+import math
 import statistics
 import sys
 from collections import Counter
@@ -23,8 +24,29 @@ def main() -> int:
         return 1
     reports = []
     for p in sys.argv[1:]:
-        with open(p, encoding="utf-8") as f:
-            reports.append(json.load(f))
+        try:
+            with open(p, encoding="utf-8") as f:
+                report = json.load(f)
+            if not isinstance(report, dict) or not isinstance(report.get("metrics"), list) or not report["metrics"]:
+                raise ValueError("metrics 必须是非空数组")
+            names = set()
+            for metric in report["metrics"]:
+                if (not isinstance(metric, dict)
+                        or not isinstance(metric.get("metric"), str)
+                        or not metric["metric"]
+                        or not isinstance(metric.get("unit"), str)):
+                    raise ValueError("指标必须包含 metric 名称和 unit 字符串")
+                name, value = metric["metric"], metric.get("value")
+                if name in names:
+                    raise ValueError(f"指标重复：{name}")
+                names.add(name)
+                if (type(value) not in (int, float, str)
+                        or (isinstance(value, (int, float)) and not math.isfinite(value))):
+                    raise ValueError(f"指标 {name} 的 value 必须为有限数值或字符串")
+            reports.append(report)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: 无法读取有效 benchmark 产物 {p}: {exc}", file=sys.stderr)
+            return 1
 
     # 按指标名聚合各次取值
     gathered: dict[str, list] = {}
