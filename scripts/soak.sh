@@ -1,13 +1,13 @@
 #!/bin/bash
 # Soak 长跑测试（T5 质量纵深，蓝图 M3 首轮启动口径）。
 #
-# 场景覆盖（对应蓝图 T5「覆盖 Lagged/重连/持久化退化」）：
+# 场景覆盖（T5 长跑子集；不注入慢消费者，不证明 Lagged/真实 Kafka 投递）：
 #   - 持续数据面：sim 南向周期采集 → kafka 北向 stub 订阅（stub 丢弃计数累积，
-#     无离线队列磁盘风险）；北向无真实消费即「慢消费者」形态，Lagged 语义长跑观察
+#     无离线队列磁盘风险）；记录转发与 Lagged 计数，确认数据持续进入插件
 #   - 周期性「重连」：每 reconnect-interval 秒 stop/start 一次南向节点（节点级重连
 #     语义）；WS 客户端重连已由集成测试覆盖，soak 不重复
 #   - 告警子系统长跑：flow threshold(低阈值) → sink_alarm 持续落库
-#   - 持久化：网关默认防抖落盘长跑 + 每 sample-interval 触发一次 flush（观测退化）
+#   - 持久化：观察网关默认防抖落盘及数据库/WAL 大小（不主动触发 flush）
 #   - 采样：每 interval 记 health/nodes_running/published/lagged/RSS/库大小 → samples.jsonl
 #
 # 用法：
@@ -66,8 +66,14 @@ GW_PID=$!
 trap 'kill -TERM $GW_PID 2>/dev/null; wait $GW_PID 2>/dev/null || true; echo "[soak] gateway stopped (graceful SIGTERM)"' EXIT
 
 BASE="http://127.0.0.1:$PORT"
-until curl -fsS -m 2 "$BASE/api/health" > /dev/null 2>&1; do sleep 0.5; done
+for attempt in {1..60}; do
+  kill -0 "$GW_PID" 2>/dev/null || { echo "[soak] FAIL: gateway exited during startup; see $LOG"; exit 1; }
+  if curl -fsS -m 2 "$BASE/api/health" > /dev/null 2>&1; then break; fi
+  [ "$attempt" -lt 60 ] || { echo "[soak] FAIL: gateway readiness timed out; see $LOG"; exit 1; }
+  sleep 0.5
+done
 echo "[soak] gateway up (pid $GW_PID)"
+curl -fsS -m 5 "$BASE/api/version" > "$DATA_DIR/version.json"
 
 # ---------- 搭建长跑拓扑 ----------
 api() { curl -fsS -m 10 "$@"; }
@@ -115,18 +121,24 @@ echo "[soak] north kafka stub = $kafka_id"
 # 订阅：两个南向组 → kafka stub。必须走 /api 前缀 + PUT + {subscriptions:[...]} 包裹：
 # 裸路径会被 SPA fallback 吞成 200 + index.html——「看起来成功」实际没订阅
 # （2026-11-22 首轮 8.5h 的 north_lagged 全空、bus_no_subscribers 一路涨，就是这个静默失败）
+# PUT 是全量替换：收集两项后一次提交，避免后一项覆盖前一项。
+subscriptions=()
 for id in "${south_ids[@]}"; do
   gid=$(api "$BASE/api/nodes/$id/groups" | python3 -c 'import json,sys
 d = json.load(sys.stdin)
 items = d["items"] if isinstance(d, dict) else d
 print(items[0]["id"])')
-  resp=$(curl -fsS -m 10 -X PUT "$BASE/api/nodes/$kafka_id/subscriptions" -H 'Content-Type: application/json' \
-    -d "{\"subscriptions\":[{\"south_node_id\":\"$id\",\"group_id\":\"$gid\"}]}" 2>&1) || {
-    echo "[soak] FAIL: subscribe $id -> $kafka_id: ${resp:-<no body>}"
-    exit 1
-  }
-  echo "[soak] subscribed $id/$gid -> kafka"
+  subscriptions+=("{\"south_node_id\":\"$id\",\"group_id\":\"$gid\"}")
 done
+payload=$(python3 -c 'import json,sys; print(json.dumps({"subscriptions": [json.loads(s) for s in sys.argv[1:]]}))' "${subscriptions[@]}")
+api -X PUT "$BASE/api/nodes/$kafka_id/subscriptions" -H 'Content-Type: application/json' -d "$payload"
+# 回读核对完整集合，服务端过滤无效订阅也必须使本轮启动失败。
+api "$BASE/api/nodes/$kafka_id/subscriptions" | python3 -c 'import json,sys
+actual = json.load(sys.stdin)
+expected = json.loads(sys.argv[1])["subscriptions"]
+key = lambda s: (s["south_node_id"], s["group_id"])
+assert sorted(map(key, actual)) == sorted(map(key, expected)), (actual, expected)
+print("[soak] verified subscriptions:", len(actual))' "$payload"
 
 # 告警链路 flow：sim → threshold(low=100，sim 值域 15-25 恒低于阈值 → 恒触发) → sink_alarm
 g0=$(api "$BASE/api/nodes/${south_ids[0]}/groups" | python3 -c 'import json,sys
@@ -196,14 +208,16 @@ rec = {
     "nodes_total": num("gateway_nodes_total"),
     "nodes_running": num("gateway_nodes_running"),
     "south_published": num("gateway_data_flow_south_published"),
+    "north_forwarded": num("gateway_data_flow_north_forwarded"),
+    "north_lagged_total": num("gateway_data_flow_north_lagged"),
     "bus_no_subscribers": num("gateway_data_flow_bus_no_subscribers"),
     "alarms_total": fnum(os.environ.get("ALARMS", "0")),
 }
 lag = {}
 for line in metrics.splitlines():
-    if line.startswith("gateway_north_lagged"):
-        m = re.search(r'\{node="([^"]+)"\}\s+([\d.e+]+)', line)
-        if m: lag[m.group(1)] = float(m.group(2))
+    if line.startswith("gateway_north_lagged_by_node{"):
+        m = re.search(r'north_node_id="([^"]+)"', line)
+        if m: lag[m.group(1)] = float(line.rsplit(" ", 1)[1])
 rec["north_lagged"] = lag
 print(json.dumps(rec, ensure_ascii=False))
 PYEOF
@@ -254,10 +268,13 @@ lines = [
     f"- 采样数：{len(samples)}（健康异常 {down} 次）",
     f"- RSS：峰 {max(rss)/1024:.1f} MB / 末 {rss[-1]/1024:.1f} MB" if rss else "- RSS：无样本",
     f"- 南向发布计数：{pub[-1]:.0f}" if pub else "- 南向发布：无样本",
-    f"- 北向 Lagged 累计：{lagged:.0f}",
+    f"- 北向转发计数：{samples[-1].get('north_forwarded')}" if samples else "- 北向转发：无样本",
+    f"- 北向 Lagged 累计：{samples[-1].get('north_lagged_total')}（分节点合计 {lagged:.0f}）" if samples else "- 北向 Lagged：无样本",
+    f"- 实际采样跨度：{(samples[-1]['ts'] - samples[0]['ts']) / 3600:.2f} 小时" if samples else "- 实际采样跨度：无样本",
+    f"- 超过 120 秒的采样间隔：{sum(b['ts'] - a['ts'] > 120 for a, b in zip(samples, samples[1:]))} 次",
     f"- 告警行数：{samples[-1].get('alarms_total', 0):.0f}（≥1 即告警链路活跃；同键 active 告警只前移时间戳不新增行——生命周期去重是预期行为）",
     f"- 库大小：{db[0]:.0f} → {db[-1]:.0f} 字节" if db else "- 库大小：无样本",
-    f"- 判据（人工审阅）：RSS 是否线性上扬（泄漏嫌疑）；发布计数是否持续增长；Lagged 只增后恒定为 Lagged 语义生效；告警行数 ≥1 为告警链路健康",
+    "- 判据（人工审阅）：采样跨度须满 72h 并检查间断；RSS 是否持续增长；南向发布与北向转发是否持续增长；Lagged 非零须调查；告警行数 ≥1。Kafka stub 不证明真实投递，本场景不验证慢消费者背压。",
 ]
 with open(os.environ["SUMMARY"], "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
