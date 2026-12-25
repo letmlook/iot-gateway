@@ -80,8 +80,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      # v2.0-beta.1 / v2.0.0 → 镜像 tag 2.0-beta.1、2.0、2.0.x（不推 latest：
-      # prerelease 不占 latest 位，正式版打 tag 时再显式补）
+      # v2.0.0-rc.7 / v2.0.0 → 镜像 tag 2.0.0-rc.7 / 2.0.0；正式 semver tag 由
+      # metadata-action 默认 flavor latest=auto 自动追加 latest（prerelease 不占 latest 位）
       - uses: docker/metadata-action@v5
         id: meta
         with:
