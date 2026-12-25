@@ -114,6 +114,44 @@ class BenchPipelineTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(previous.read_text())["date"], date)
 
+    def test_workflow_alert_issue_does_not_depend_on_missing_label(self):
+        workflow = (ROOT / ".github/workflows/bench-nightly.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Open alert issue on regression\n", 1)[1]
+        command = textwrap.dedent(step.split("run: |\n", 1)[1].split("\n      - ", 1)[0])
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        calls = self.root / "gh-calls"
+        gh = bin_dir / "gh"
+        gh.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/env bash
+            echo "$*" >> {calls}
+            if [ "$1 $2" = "issue list" ]; then
+              exit 0
+            fi
+            if [ "$1 $2" = "issue create" ]; then
+              for arg in "$@"; do
+                if [ "$arg" = "--label" ]; then
+                  echo "could not add label: not found" >&2
+                  exit 1
+                fi
+              done
+            fi
+            exit 0
+        """), encoding="utf-8")
+        gh.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "GH_TOKEN": "test",
+            "SUMMARY": "bus throughput regressed",
+            "RUN_URL": "https://example.test/runs/1",
+        }
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", command], cwd=self.root,
+                                capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("issue create", calls.read_text(encoding="utf-8"))
+        self.assertIn("bus throughput regressed", calls.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

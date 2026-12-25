@@ -95,7 +95,7 @@ jobs:
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --body "$BODY"
           else
-            gh issue create --title "$TITLE" --body "$BODY" --label "performance"
+            gh issue create --title "$TITLE" --body "$BODY"
           fi
 
       - uses: actions/upload-artifact@v4
